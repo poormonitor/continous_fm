@@ -7,9 +7,6 @@ import pickle
 
 def main():
     factors = get_factors()
-    
-    print("Factors Head:")
-    print(factors.head())
 
     beta = get_beta(factors)
 
