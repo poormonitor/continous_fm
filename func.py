@@ -16,3 +16,7 @@ def optimize_type(df: pd.DataFrame) -> pd.DataFrame:
     for col in df.select_dtypes(include=["object"]).columns:
         df[col] = df[col].astype("category")
     return df
+
+def remove_nan(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.replace([np.inf, -np.inf], np.nan).dropna()
+    return df

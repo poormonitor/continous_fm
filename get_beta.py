@@ -1,77 +1,83 @@
-from read_file import read_15m_data
-from const import get_time_range, njobs
+from read_file import read_high_freq_data
+from const import get_time_range, njobs, factors_all
 import pandas as pd
-from typing import Tuple
-from func import solve_vector, optimize_type
+from typing import Tuple, Dict
+from func import solve_vector, optimize_type, remove_nan
 from joblib import Parallel, delayed
+import numpy as np
 
 
 def get_beta_continous(
     time: str, factors: pd.DataFrame
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     print(f"Processing beta for time: {time}")
-    data_15m = read_15m_data(time)
+    data_15m = read_high_freq_data(time)
     data_15m = data_15m.join(factors, on="date", how="inner")
-    data_15m = data_15m.dropna()
+    data_15m = remove_nan(data_15m)
 
     columns_nc = [i for i in factors.columns if "_h" in i or "_l" in i]
     columns_c = [i for i in factors.columns if "_c" in i]
 
-    rest = []
-    for key in columns_nc:
-        data_0 = data_15m[key] != 0
-        rest.append(data_15m[data_0])
-        data_15m = data_15m[~data_0]
+    index_nc = data_15m[columns_nc].any(axis=1)
+    rest_df = data_15m[index_nc]
+    data_15m = data_15m[~index_nc]
 
-    data = {key: [] for key in columns_c}
-    instruments = data_15m["instrument"].unique()
-    for instrument in instruments:
-        data_i = data_15m[data_15m["instrument"] == instrument]
+    grouped = data_15m.groupby("instrument", observed=True)
+    betas_arr = np.empty((len(grouped), len(columns_c)), dtype="float32")
 
+    for i, (_, data_i) in enumerate(grouped):
         A = data_i[columns_c].to_numpy()
         b = data_i["return"].to_numpy()
 
         betas = solve_vector(A, b)[0]
+        betas_arr[i, :] = betas
 
-        for i, key in enumerate(columns_c):
-            data[key].append(betas[i])
-
-    beta_df = pd.DataFrame(data)
-    beta_df["instrument"] = instruments
-
-    rest_df = pd.concat(rest)
+    beta_df = pd.DataFrame(betas_arr, columns=columns_c)
+    beta_df["instrument"] = list(grouped.groups.keys())
 
     return beta_df, rest_df
 
 
 def get_beta_uncontinous(rest_df: pd.DataFrame) -> pd.DataFrame:
     columns_nc = [i for i in rest_df.columns if "_h" in i or "_l" in i]
-    rest_df = rest_df.dropna()
+    rest_df = remove_nan(rest_df)
 
-    data = {key: [] for key in columns_nc}
-    instruments = rest_df["instrument"].unique()
-    for instrument in instruments:
-        data_i = rest_df[rest_df["instrument"] == instrument]
+    grouped = rest_df.groupby("instrument", observed=True)
+    beta_arr = np.empty((len(grouped), len(columns_nc)), dtype="float32")
+    
+    for i, (_, data_i) in enumerate(grouped):
 
         A = data_i[columns_nc].to_numpy()
         b = data_i["return"].to_numpy()
 
         betas = solve_vector(A, b)[0]
+        beta_arr[i, :] = betas
 
-        for i, key in enumerate(columns_nc):
-            data[key].append(betas[i])
-
-    beta_df = pd.DataFrame(data)
-    beta_df["instrument"] = instruments
+    beta_df = pd.DataFrame(beta_arr, columns=columns_nc)
+    beta_df["instrument"] = list(grouped.groups.keys())
 
     return beta_df
 
 
-def get_beta(factors):
+def recover_monthly(data: pd.DataFrame) -> Dict[str, pd.DataFrame]:
+    grouped = data.groupby(data.index.to_period("M"))
+    monthly = {p.strftime("%Y%m"): group.copy() for p, group in grouped}
+    ordered = {t: monthly[t] for t in get_time_range() if t in monthly}
+    return ordered
+
+
+def get_beta(factors, factor_cnt):
     beta_values = []
     rest_values = []
 
-    vals = Parallel(n_jobs=njobs * 2, backend="loky")(
+    factors_columns = []
+    for f in factors.columns.to_list():
+        if f.split("_")[0] in factors_all[:factor_cnt]:
+            factors_columns.append(f)
+    factors = factors[factors_columns]
+    factors = recover_monthly(factors)
+
+    vals = Parallel(n_jobs=njobs, backend="loky")(
         delayed(get_beta_continous)(time, factors[time]) for time in get_time_range()
     )
 
@@ -90,6 +96,8 @@ def get_beta(factors):
 
     beta_value = beta_value_c.join(beta_value_nc, on="instrument", how="left")
     beta_value = beta_value.reset_index()
+    beta_value = remove_nan(beta_value)
     beta_value = optimize_type(beta_value)
+    beta_value["date"] = pd.to_datetime(beta_value["date"], format="%Y%m")
 
     return beta_value
