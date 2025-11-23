@@ -1,6 +1,6 @@
 from get_factors import get_factors
 from get_beta import get_beta
-from get_error import get_error
+from get_error import get_lambdas, get_error
 from draw_fig import draw_continous, draw_scatter
 from const import freq, start_year, end_year, std_cnt, factors_all
 from datetime import datetime
@@ -17,22 +17,29 @@ def main():
     factors = get_factors()
 
     betas = []
-    sigmas = []
+    lambdas = []
+    tstats_list = []
+    wald_list = []
 
     for i in range(1, len(factors_all) + 1):
         print(f"Calculating for first {i} factors")
         beta = get_beta(factors, i)
-        sigma = get_error(beta)
+        lambda_now = get_lambdas(beta)
+        tstats, wald = get_error(lambda_now)
         betas.append(beta)
-        sigmas.append(sigma)
+        lambdas.append(lambda_now)
+        tstats_list.append(tstats)
+        wald_list.append(wald)
 
     draw_continous(betas[-1])
     draw_scatter(betas[-1])
 
     data = {
-        "factor": factors,
-        "beta": betas,
-        "sigma_2_lambda": sigmas,
+        "factors": factors,
+        "betas": betas,
+        "lambdas": lambdas,
+        "tstats": tstats_list,
+        "wald": wald_list,
     }
 
     with open("./results.pkl", "wb") as f:

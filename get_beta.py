@@ -1,6 +1,6 @@
 from read_file import read_high_freq_data
 from const import get_time_range, njobs, factors_all
-import pandas as pd
+import polars as pl
 from typing import Tuple, Dict
 from func import solve_vector, optimize_type, remove_nan
 from joblib import Parallel, delayed
@@ -8,8 +8,8 @@ import numpy as np
 
 
 def get_beta_continous(
-    time: str, factors: pd.DataFrame
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    time: str, factors: pl.DataFrame
+) -> Tuple[pl.DataFrame, pl.DataFrame]:
     print(f"Processing beta for time: {time}")
     data_15m = read_high_freq_data(time)
     data_15m = data_15m.join(factors, on="date", how="inner")
@@ -18,51 +18,59 @@ def get_beta_continous(
     columns_nc = [i for i in factors.columns if "_h" in i or "_l" in i]
     columns_c = [i for i in factors.columns if "_c" in i]
 
-    index_nc = data_15m[columns_nc].any(axis=1)
-    rest_df = data_15m[index_nc]
-    data_15m = data_15m[~index_nc]
+    is_nc = pl.any_horizontal([pl.col(c) != 0 for c in columns_nc])
+    data_15m = data_15m.with_columns(is_nc.alias("is_nc"))
+    rest_df = data_15m.filter(pl.col("is_nc"))
+    data_15m = data_15m.filter(~pl.col("is_nc"))
+    rest_df = rest_df.drop("is_nc")
+    data_15m = data_15m.drop("is_nc")
 
-    grouped = data_15m.groupby("instrument", observed=True)
-    betas_arr = np.empty((len(grouped), len(columns_c)), dtype="float32")
+    partitions = data_15m.partition_by("instrument", as_dict=True)
+    betas_list = []
+    instruments_list = []
 
-    for i, (_, data_i) in enumerate(grouped):
-        A = data_i[columns_c].to_numpy()
+    for instrument, data_i in partitions.items():
+        A = data_i.select(columns_c).to_numpy()
         b = data_i["return"].to_numpy()
-
         betas = solve_vector(A, b)[0]
-        betas_arr[i, :] = betas
+        betas_list.append(betas)
+        instruments_list.append(instrument[0])
 
-    beta_df = pd.DataFrame(betas_arr, columns=columns_c)
-    beta_df["instrument"] = list(grouped.groups.keys())
+    beta_arr = np.array(betas_list)
+    beta_df = pl.DataFrame(beta_arr, schema=columns_c)
+    beta_df = beta_df.with_columns(pl.Series("instrument", instruments_list))
+    beta_df = optimize_type(beta_df)
 
     return beta_df, rest_df
 
 
-def get_beta_uncontinous(rest_df: pd.DataFrame) -> pd.DataFrame:
+def get_beta_uncontinous(rest_df: pl.DataFrame) -> pl.DataFrame:
     columns_nc = [i for i in rest_df.columns if "_h" in i or "_l" in i]
     rest_df = remove_nan(rest_df)
 
-    grouped = rest_df.groupby("instrument", observed=True)
-    beta_arr = np.empty((len(grouped), len(columns_nc)), dtype="float32")
-    
-    for i, (_, data_i) in enumerate(grouped):
+    partitions = rest_df.partition_by("instrument", as_dict=True)
+    betas_list = []
+    instruments_list = []
 
-        A = data_i[columns_nc].to_numpy()
+    for instrument, data_i in partitions.items():
+        A = data_i.select(columns_nc).to_numpy()
         b = data_i["return"].to_numpy()
-
         betas = solve_vector(A, b)[0]
-        beta_arr[i, :] = betas
+        betas_list.append(betas)
+        instruments_list.append(instrument[0])
 
-    beta_df = pd.DataFrame(beta_arr, columns=columns_nc)
-    beta_df["instrument"] = list(grouped.groups.keys())
+    beta_arr = np.array(betas_list)
+    beta_df = pl.DataFrame(beta_arr, schema=columns_nc)
+    beta_df = beta_df.with_columns(pl.Series("instrument", instruments_list))
+    beta_df = optimize_type(beta_df)
 
     return beta_df
 
 
-def recover_monthly(data: pd.DataFrame) -> Dict[str, pd.DataFrame]:
-    grouped = data.groupby(data.index.to_period("M"))
-    monthly = {p.strftime("%Y%m"): group.copy() for p, group in grouped}
-    ordered = {t: monthly[t] for t in get_time_range() if t in monthly}
+def recover_monthly(data: pl.DataFrame) -> Dict[str, pl.DataFrame]:
+    data = data.with_columns(pl.col("date").dt.strftime("%Y%m").alias("month"))
+    partitions = data.partition_by("month", as_dict=True)
+    ordered = {t[0]: e.drop("month") for t, e in partitions.items()}
     return ordered
 
 
@@ -71,10 +79,11 @@ def get_beta(factors, factor_cnt):
     rest_values = []
 
     factors_columns = []
-    for f in factors.columns.to_list():
+    for f in factors.columns:
         if f.split("_")[0] in factors_all[:factor_cnt]:
             factors_columns.append(f)
-    factors = factors[factors_columns]
+
+    factors = factors.select(["date"] + factors_columns)
     factors = recover_monthly(factors)
 
     vals = Parallel(n_jobs=njobs, backend="loky")(
@@ -83,21 +92,20 @@ def get_beta(factors, factor_cnt):
 
     for i, time in enumerate(get_time_range()):
         beta, rest = vals[i]
-        beta["date"] = time
+        beta = beta.with_columns(pl.lit(time).alias("date"))
         beta_values.append(beta)
         rest_values.append(rest)
 
-    beta_value_c = pd.concat(beta_values)
-    beta_value_c = beta_value_c.set_index(["instrument", "date"])
+    beta_value_c = pl.concat(beta_values)
+    rest_df = pl.concat(rest_values)
 
-    rest_df = pd.concat(rest_values)
-    beta_value_nc = get_beta_uncontinous(rest_df)
-    beta_value_nc = beta_value_nc.set_index("instrument")
+    if len(rest_df) > 0:
+        beta_value_nc = get_beta_uncontinous(rest_df)
+        beta_value = beta_value_c.join(beta_value_nc, on="instrument", how="left")
+    else:
+        beta_value = beta_value_c
 
-    beta_value = beta_value_c.join(beta_value_nc, on="instrument", how="left")
-    beta_value = beta_value.reset_index()
     beta_value = remove_nan(beta_value)
-    beta_value = optimize_type(beta_value)
-    beta_value["date"] = pd.to_datetime(beta_value["date"], format="%Y%m")
+    beta_value = beta_value.with_columns(pl.col("date").str.to_datetime("%Y%m"))
 
     return beta_value

@@ -1,6 +1,6 @@
 import numpy as np
 from numba import njit
-import pandas as pd
+import polars as pl
 
 
 @njit
@@ -8,15 +8,15 @@ def solve_vector(m1, m2):
     return np.linalg.lstsq(np.ascontiguousarray(m1), np.ascontiguousarray(m2))
 
 
-def optimize_type(df: pd.DataFrame) -> pd.DataFrame:
-    for col in df.select_dtypes(include=["float64"]).columns:
-        df[col] = pd.to_numeric(df[col], downcast="float")
-    for col in df.select_dtypes(include=["int64"]).columns:
-        df[col] = pd.to_numeric(df[col], downcast="integer")
-    for col in df.select_dtypes(include=["object"]).columns:
-        df[col] = df[col].astype("category")
+def optimize_type(df: pl.DataFrame) -> pl.DataFrame:
+    df = df.with_columns(
+        [pl.col(pl.Float64).cast(pl.Float32), pl.col(pl.Int64).cast(pl.Int32)]
+    )
     return df
 
-def remove_nan(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.replace([np.inf, -np.inf], np.nan).dropna()
+
+def remove_nan(df: pl.DataFrame) -> pl.DataFrame:
+    df = df.filter(
+        pl.all_horizontal([pl.col(pl.Float32, pl.Float64).is_finite()])
+    ).drop_nulls()
     return df

@@ -1,35 +1,22 @@
 import os
 from const import source, freq
-import pandas as pd
+import polars as pl
 from func import optimize_type
 import pyarrow.orc as orc
 
 
-def read_orc_file(file_name):
+def read_orc_file(file_name, cols=None):
     assert os.path.exists(os.path.join(source, file_name))
-    table = orc.read_table(os.path.join(source, file_name))
-    df = table.to_pandas()
-    df = optimize_type(df)
+    table = orc.read_table(os.path.join(source, file_name), columns=cols)
+    df = pl.from_arrow(table)
     return df
 
 
 def transform_1m_to_freq(df):
-    df = df.sort_values(["instrument", "date"])
-
-    df_15m = df.groupby(
-        ["instrument", pd.Grouper(key="date", freq=freq)],
-        observed=True,
-        sort=False,
-        as_index=False,
-    ).agg(
-        {
-            "open": "first",
-            "close": "last",
-            "high": "max",
-            "low": "min",
-            "volume": "sum",
-            "amount": "sum",
-        }
+    df_15m = (
+        df.sort(["instrument", "date"])
+        .group_by_dynamic("date", every=freq, by="instrument", closed="left")
+        .agg([pl.col("close").last()])
     )
 
     return df_15m
@@ -37,27 +24,28 @@ def transform_1m_to_freq(df):
 
 def read_high_freq_data(time):
     file_name = f"cn_stock_bar1m_c_{time}.orc"
-    returns = read_orc_file(file_name)
-    returns = returns.drop("adjust_factor", axis=1)
+    cols = ["instrument", "date", "close"]
+    returns = read_orc_file(file_name, cols)
     returns = transform_1m_to_freq(returns)
-    pct = returns.groupby("instrument", observed=True)["close"].pct_change()
-    returns["return"] = pct.astype("float32")
-    returns = returns.dropna(subset=["return"])
+    returns = optimize_type(returns)
+    returns = returns.with_columns(
+        pl.col("close").pct_change().over("instrument").alias("return")
+    ).drop_nulls(subset=["return"])
     return returns
 
 
 def read_valuation_data(time):
     file_name = f"cn_stock_valuation_{time}.orc"
-    val = read_orc_file(file_name)
+    cols = ["instrument", "date", "total_market_cap", "pe_ttm"]
+    val = read_orc_file(file_name, cols)
     val = optimize_type(val)
-    val = val.groupby("instrument", observed=True).mean(numeric_only=True)
-    val = val.reset_index()
+    val = val.group_by("instrument").mean()
     return val
 
 
 def read_daily_data(time):
     file_name = f"cn_stock_bar1d_{time}.orc"
-    daily = read_orc_file(file_name)
+    cols = ["instrument", "date", "close", "turn"]
+    daily = read_orc_file(file_name, cols)
     daily = optimize_type(daily)
-    daily = daily.drop("adjust_factor", axis=1)
     return daily

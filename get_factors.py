@@ -1,5 +1,6 @@
-import pandas as pd
+import polars as pl
 from datetime import datetime
+from dateutil.relativedelta import relativedelta
 from read_file import read_daily_data, read_high_freq_data, read_valuation_data
 from const import get_time_range, njobs, std_cnt
 from func import optimize_type, remove_nan
@@ -7,172 +8,236 @@ from joblib import Parallel, delayed
 
 
 def build_smb_and_vmg(returns, val):
-    ep_df = val[["instrument", "pe_ttm"]].set_index("instrument")
-    returns = returns.join(ep_df, on="instrument", how="inner")
-
+    ep_df = val.select(["instrument", "pe_ttm"])
     ep1, ep2 = val["pe_ttm"].quantile(0.3), val["pe_ttm"].quantile(0.7)
-    ep_bin = [float("-inf"), ep1, ep2, float("inf")]
-    returns["ep_g"] = pd.cut(returns["pe_ttm"], bins=ep_bin, labels=[0, 1, 2])
 
-    returns = returns.dropna(subset=["cap_g", "ep_g"])
-    returns = returns.groupby(["cap_g", "ep_g", "date"], observed=True)
-    returns = returns.agg({"total": "sum", "count": "sum"})
-    returns["res"] = returns["total"] / returns["count"]
+    returns = (
+        returns.join(ep_df, on="instrument", how="inner")
+        .with_columns(
+            pl.when(pl.col("pe_ttm") <= ep1)
+            .then(0)
+            .when(pl.col("pe_ttm") <= ep2)
+            .then(1)
+            .otherwise(2)
+            .alias("ep_g")
+        )
+        .drop_nulls(subset=["cap_g", "ep_g"])
+        .group_by(["cap_g", "ep_g", "date"])
+        .agg([pl.col("total").sum(), pl.col("count").sum()])
+        .with_columns(
+            [
+                (pl.col("total") / pl.col("count")).alias("res"),
+                (
+                    pl.col("cap_g").cast(pl.String) + pl.col("ep_g").cast(pl.String)
+                ).alias("g"),
+            ]
+        )
+        .pivot(values="res", index="date", columns="g")
+        .with_columns(
+            [
+                (
+                    (pl.col("00") + pl.col("01") + pl.col("02")) / 3
+                    - (pl.col("10") + pl.col("11") + pl.col("12")) / 3
+                ).alias("SMB"),
+                (
+                    (pl.col("00") + pl.col("10")) / 2
+                    - (pl.col("02") + pl.col("12")) / 2
+                ).alias("VMG"),
+            ]
+        )
+    )
 
-    r00 = returns.xs((0, 0))["res"]
-    r01 = returns.xs((0, 1))["res"]
-    r02 = returns.xs((0, 2))["res"]
-    r10 = returns.xs((1, 0))["res"]
-    r11 = returns.xs((1, 1))["res"]
-    r12 = returns.xs((1, 2))["res"]
-
-    smb = (r00 + r01 + r02) / 3 - (r10 + r11 + r12) / 3
-    vmg = (r00 + r10) / 2 - (r02 + r12) / 2
-
-    return smb, vmg
+    return returns.select(["date", "SMB"]), returns.select(["date", "VMG"])
 
 
 def build_pmo(returns, daily):
-    turn = daily.groupby("instrument", as_index=False, observed=True)["turn"].mean()
-    turn_df = turn[["instrument", "turn"]].set_index("instrument")
-    returns = returns.join(turn_df, on="instrument", how="inner")
+    turn = daily.group_by("instrument").agg(pl.col("turn").mean())
+    returns = returns
 
-    turn_threshold = turn["turn"].quantile(0.3)
-    turn_bin = [float("-inf"), turn_threshold, float("inf")]
-    returns["turn_g"] = pd.cut(returns["turn"], bins=turn_bin, labels=[0, 1])
+    turn_t1, turn_t2 = turn["turn"].quantile(0.3), turn["turn"].quantile(0.7)
+    returns = (
+        returns.join(turn.select(["instrument", "turn"]), on="instrument", how="inner")
+        .with_columns(
+            pl.when(pl.col("turn") <= turn_t1)
+            .then(0)
+            .when(pl.col("turn") <= turn_t2)
+            .then(1)
+            .otherwise(2)
+            .alias("turn_g")
+        )
+        .drop_nulls(subset=["cap_g", "turn_g"])
+        .group_by(["cap_g", "turn_g", "date"])
+        .agg([pl.col("total").sum(), pl.col("count").sum()])
+        .with_columns(
+            [
+                (pl.col("total") / pl.col("count")).alias("res"),
+                (
+                    pl.col("cap_g").cast(pl.String) + pl.col("turn_g").cast(pl.String)
+                ).alias("g"),
+            ]
+        )
+        .pivot(values="res", index="date", columns="g")
+        .with_columns(
+            (
+                (pl.col("00") + pl.col("10")) / 2 - (pl.col("02") + pl.col("12")) / 2
+            ).alias("PMO")
+        )
+    )
 
-    returns = returns.dropna(subset=["cap_g", "turn_g"])
-    returns = returns.groupby(["cap_g", "turn_g", "date"], observed=True)
-    returns = returns.agg({"total": "sum", "count": "sum"})
-    returns["res"] = returns["total"] / returns["count"]
-
-    r00 = returns.xs((0, 0))["res"]
-    r01 = returns.xs((0, 1))["res"]
-    r10 = returns.xs((1, 0))["res"]
-    r11 = returns.xs((1, 1))["res"]
-
-    pmo = (r00 + r10) / 2 - (r01 + r11) / 2
-
-    return pmo
+    return returns.select(["date", "PMO"])
 
 
 def build_mkt(returns):
-    mkt = returns.groupby("date").agg({"total": "sum", "count": "sum"})
-    mkt = mkt["total"] / mkt["count"]
-    return mkt
+    mkt = returns.group_by("date").agg([pl.col("total").sum(), pl.col("count").sum()])
+    mkt = mkt.with_columns((pl.col("total") / pl.col("count")).alias("MKT"))
+    return mkt.select(["date", "MKT"])
 
 
 def build_mom(returns, mom):
     mom_t0, mom_t1 = mom["mom"].quantile(0.3), mom["mom"].quantile(0.7)
-    mom_bin = [float("-inf"), mom_t0, mom_t1, float("inf")]
-    returns["mom_g"] = pd.cut(returns["mom"], bins=mom_bin, labels=[0, 1, 2])
 
-    returns = returns.dropna(subset=["mom_g"])
-    returns = returns.groupby(["cap_g", "mom_g", "date"], observed=True)
-    returns = returns.agg({"total": "sum", "count": "sum"})
-    returns["res"] = returns["total"] / returns["count"]
+    returns = (
+        returns.with_columns(
+            pl.when(pl.col("mom") <= mom_t0)
+            .then(0)
+            .when(pl.col("mom") <= mom_t1)
+            .then(1)
+            .otherwise(2)
+            .alias("mom_g")
+        )
+        .drop_nulls(subset=["mom_g"])
+        .group_by(["cap_g", "mom_g", "date"])
+        .agg([pl.col("total").sum(), pl.col("count").sum()])
+        .with_columns(
+            [
+                (pl.col("total") / pl.col("count")).alias("res"),
+                (
+                    pl.col("cap_g").cast(pl.String) + pl.col("mom_g").cast(pl.String)
+                ).alias("g"),
+            ]
+        )
+        .pivot(values="res", index="date", columns="g")
+        .with_columns(
+            (
+                (pl.col("02") + pl.col("12")) / 2 - (pl.col("00") + pl.col("10")) / 2
+            ).alias("MOM")
+        )
+    )
 
-    r00 = returns.xs((0, 0))["res"]
-    r02 = returns.xs((0, 2))["res"]
-    r10 = returns.xs((1, 0))["res"]
-    r12 = returns.xs((1, 2))["res"]
-
-    mom = (r00 + r10) / 2 - (r02 + r12) / 2
-
-    return mom
+    return returns.select(["date", "MOM"])
 
 
 def calculate_mom(time):
     dt = datetime.strptime(time, "%Y%m")
 
-    dt_1m = dt.replace(day=1) - pd.DateOffset(months=1)
+    dt_1m = dt.replace(day=1) - relativedelta(months=1)
     time_1m = dt_1m.strftime("%Y%m")
     daily_1m = read_daily_data(time_1m)
-    close_1m = daily_1m.groupby("instrument", observed=True)["close"].last()
-    close_1m = close_1m.reset_index()
+    close_1m = (
+        daily_1m.sort("date")
+        .group_by("instrument")
+        .last()
+        .select(["instrument", "close"])
+    )
 
-    dt_1y = dt.replace(day=1) - pd.DateOffset(years=1)
+    dt_1y = dt.replace(day=1) - relativedelta(years=1)
     time_1y = dt_1y.strftime("%Y%m")
     daily_1y = read_daily_data(time_1y)
-    close_1y = daily_1y.groupby("instrument", observed=True)["close"].last()
-    close_1y = close_1y.reset_index()
+    close_1y = (
+        daily_1y.sort("date")
+        .group_by("instrument")
+        .last()
+        .select(["instrument", "close"])
+    )
 
-    mom = pd.merge(close_1m, close_1y, on="instrument", suffixes=("_1m", "_1y"))
-    mom["mom"] = (mom["close_1m"] - mom["close_1y"]) / mom["close_1y"]
-    mom = mom[["instrument", "mom"]]
+    mom = close_1m.join(close_1y, on="instrument", suffix="_1y")
+    mom = mom.with_columns(
+        ((pl.col("close") - pl.col("close_1y")) / pl.col("close_1y")).alias("mom")
+    )
 
-    return mom
+    return mom.select(["instrument", "mom"])
 
 
-def get_factors_helper(time) -> pd.DataFrame:
+def get_factors_helper(time) -> pl.DataFrame:
     print(f"Processing factors for time: {time}")
 
     returns = read_high_freq_data(time)
     val = read_valuation_data(time)
     daily = read_daily_data(time)
 
-    cap_threshold = val["total_market_cap"].quantile(0.3)
-    instruments_keep = val[val["total_market_cap"] > cap_threshold]["instrument"]
-    returns = returns[returns["instrument"].isin(instruments_keep)]
-
-    df_cap = val[["instrument", "total_market_cap"]].set_index("instrument")
-    returns = returns.join(df_cap, on="instrument", how="inner")
+    cap_t = val["total_market_cap"].quantile(0.3)
+    instruments_keep = val.filter(pl.col("total_market_cap") > cap_t)["instrument"]
+    returns = returns.filter(pl.col("instrument").is_in(instruments_keep))
 
     mom = calculate_mom(time)
-    df_mom = mom.set_index("instrument")
-    returns = returns.join(df_mom, on="instrument", how="inner")
+    returns = returns.join(mom, on="instrument", how="inner")
+    returns = returns.join(val, on="instrument", how="inner")
+    returns = returns.drop_nulls(subset=["total_market_cap", "mom"])
 
-    returns = returns.dropna(subset=["total_market_cap", "mom"])
-    returns["total"] = returns["total_market_cap"] * returns["return"]
-    returns["count"] = returns["total_market_cap"]
+    returns = returns.with_columns(
+        (pl.col("total_market_cap") * pl.col("return")).alias("total"),
+        pl.col("total_market_cap").alias("count"),
+    )
 
-    cap_bin = [float("-inf"), val["total_market_cap"].median(), float("inf")]
-    returns["cap_g"] = pd.cut(returns["total_market_cap"], bins=cap_bin, labels=[0, 1])
+    cap_median = val["total_market_cap"].median()
+    returns = returns.with_columns(
+        pl.when(pl.col("total_market_cap") <= cap_median)
+        .then(0)
+        .otherwise(1)
+        .alias("cap_g")
+    )
 
     mkt = build_mkt(returns)
     smb, vmg = build_smb_and_vmg(returns, val)
-    mom = build_mom(returns, mom)
+    mom_factor = build_mom(returns, mom)
     pmo = build_pmo(returns, daily)
 
-    factors = {
-        "MKT": mkt,
-        "SMB": smb,
-        "VMG": vmg,
-        "PMO": pmo,
-        "MOM": mom,
-    }
+    factors = (
+        mkt.join(smb, on="date", how="left")
+        .join(vmg, on="date", how="left")
+        .join(pmo, on="date", how="left")
+        .join(mom_factor, on="date", how="left")
+    )
 
-    return pd.DataFrame(factors)
+    factors = optimize_type(factors)
 
-
-def detach_factor(factors: pd.DataFrame) -> pd.DataFrame:
-    detached = {}
-    for key in factors.columns:
-        series = factors[key].astype("float32")
-        std = series.std()
-        low_mask = series < -std * std_cnt
-        high_mask = series > std * std_cnt
-        cont_mask = ~(low_mask | high_mask)
-
-        detached[f"{key}_c"] = series.where(cont_mask, 0.0).values
-        detached[f"{key}_l"] = series.where(low_mask, 0.0).values
-        detached[f"{key}_h"] = series.where(high_mask, 0.0).values
-
-    index = factors[list(factors.keys())[0]].index
-    detached = pd.DataFrame(detached, index=index)
-    detached = detached.dropna()
-
-    return detached
+    return factors
 
 
-def get_factors() -> pd.DataFrame:
+def detach_factor(factors: pl.DataFrame) -> pl.DataFrame:
+    factor_cols = [c for c in factors.columns if c != "date"]
+    exprs = []
+    for key in factor_cols:
+        std = factors[key].std()
+        exprs.append(
+            pl.when((pl.col(key) >= -std * std_cnt) & (pl.col(key) <= std * std_cnt))
+            .then(pl.col(key))
+            .otherwise(0.0)
+            .alias(f"{key}_c")
+        )
+        exprs.append(
+            pl.when(pl.col(key) < -std * std_cnt)
+            .then(pl.col(key))
+            .otherwise(0.0)
+            .alias(f"{key}_l")
+        )
+        exprs.append(
+            pl.when(pl.col(key) > std * std_cnt)
+            .then(pl.col(key))
+            .otherwise(0.0)
+            .alias(f"{key}_h")
+        )
+
+    return factors.select(["date"] + exprs)
+
+
+def get_factors() -> pl.DataFrame:
     results = Parallel(n_jobs=njobs, backend="loky")(
         delayed(get_factors_helper)(time) for time in get_time_range()
     )
 
-    df = pd.concat(results).sort_index()
+    df = pl.concat(results).sort("date")
     df = remove_nan(df)
     df = detach_factor(df)
-    df = optimize_type(df)
 
     return df

@@ -5,7 +5,7 @@ std_cnt = 2
 njobs = 2
 start_year = 2006
 end_year = 2024
-freq = "15min"
+freq = "15m"
 factors_all = ["MKT", "SMB", "VMG", "PMO", "MOM"]
 
 
