@@ -8,7 +8,7 @@ import polars as pl
 import numpy as np
 
 
-def get_lambda_helper(time, beta):
+def get_lambda_helper(time: str, beta: pl.DataFrame):
     print(f"Processing lambdas for time: {time}")
     data_15m = read_high_freq_data(time)
 
@@ -24,30 +24,45 @@ def get_lambda_helper(time, beta):
 
     partitions = data_merged.partition_by("date", as_dict=True)
     lambdas_list = []
+    r2_list = []
+    keys = []
 
-    for _, data_now in partitions.items():
+    for key, data_now in partitions.items():
         A = data_now.select(beta_columns).to_numpy()
         b = data_now["return"].to_numpy()
-        lambdas_list.append(solve_vector(A, b)[0])
+
+        r = solve_vector(A, b)
+        lambdas_list.append(r[0])
+
+        rss = np.sum(r[1])
+        tss = np.sum((b - np.mean(b)) ** 2)
+        r2 = 1 - rss / tss if tss != 0 else 1
+        r2_list.append(r2)
+
+        keys.append(key[0])
 
     lambda_arr = np.array(lambdas_list)
     lambda_df = pl.DataFrame(lambda_arr, schema=beta_columns)
     lambda_df = optimize_type(lambda_df)
-    lambda_df = lambda_df.with_columns(
-        pl.lit(time).str.to_datetime("%Y%m").alias("date")
-    )
+    lambda_df = lambda_df.with_columns(pl.Series(keys).alias("date"))
 
-    return lambda_df
+    r_arr = np.array(r2_list)
+    r2_df = pl.DataFrame(r_arr, schema=["r2"])
+    r2_df = optimize_type(r2_df)
+    r2_df = r2_df.with_columns(pl.Series(keys).alias("date"))
+
+    return lambda_df, r2_df
 
 
-def get_lambdas(beta):
+def get_lambdas(beta: pl.DataFrame) -> pl.DataFrame:
     results = Parallel(n_jobs=njobs, backend="loky")(
         delayed(get_lambda_helper)(time, beta) for time in get_time_range()
     )
 
-    all_lambdas = pl.concat(results)
+    all_lambdas = pl.concat([r[0] for r in results])
+    all_r2 = pl.concat([r[1] for r in results])
 
-    return all_lambdas
+    return all_lambdas, all_r2
 
 
 def get_tstats(lambdas: pl.DataFrame) -> pl.DataFrame:
@@ -67,9 +82,21 @@ def get_tstats(lambdas: pl.DataFrame) -> pl.DataFrame:
     return tstats
 
 
+def do_wald(r: np.ndarray, cov: np.ndarray, data: np.ndarray):
+    if r.shape[1] == 1:
+        t_val = np.sum(data) / np.sqrt(np.sum(cov))
+        wald_val = t_val**2
+    else:
+        w = (r @ data).T @ np.linalg.inv(r @ cov @ r.T) @ (r @ data)
+        wald_val = np.sum(w)
+
+    p_val = 1 - chi2.cdf(wald_val, df=r.shape[0])
+
+    return wald_val, p_val
+
+
 def get_wald(lambdas: pl.DataFrame) -> pl.DataFrame:
     cols = [i.replace("_c", "") for i in lambdas.columns if "_c" in i]
-    T = lambdas.height
 
     res = []
 
@@ -77,17 +104,28 @@ def get_wald(lambdas: pl.DataFrame) -> pl.DataFrame:
         data = lambdas.select(pl.col(f"^{c}_[clh]$")).to_numpy()
         cov = np.cov(data, rowvar=False) / data.shape[0]
         data = data.mean(axis=0)
+
         r = np.array([[1, -1, 0], [0, 1, -1]])
-        w = (r @ data).T @ np.linalg.inv(r @ cov @ r.T) @ (r @ data)
-        wald_val_1 = np.sum(w)
-        p_val_1 = 1 - chi2.cdf(wald_val_1, df=2)
+        wald_val_1, p_val_1 = do_wald(r, cov, data)
 
         r = np.array([[0, 1, -1]])
-        w = (r @ data).T @ np.linalg.inv(r @ cov @ r.T) @ (r @ data)
-        wald_val_2 = np.sum(w)
-        p_val_2 = 1 - chi2.cdf(wald_val_2, df=1)
+        wald_val_2, p_val_2 = do_wald(r, cov, data)
 
         res.append((c, wald_val_1, p_val_1, wald_val_2, p_val_2))
+
+    data = lambdas.select(pl.col("^.*_c$")).to_numpy()
+    cov = np.cov(data, rowvar=False) / data.shape[0]
+    r = np.identity(data.shape[1])
+    data = data.mean(axis=0)
+    wald_val_c, p_val_c = do_wald(r, cov, data)
+
+    data = lambdas.select(pl.col("^.*_[lh]$")).to_numpy()
+    cov = np.cov(data, rowvar=False) / data.shape[0]
+    r = np.identity(data.shape[1])
+    data = data.mean(axis=0)
+    wald_val_lh, p_val_lh = do_wald(r, cov, data)
+
+    res.append(("ALL", wald_val_c, p_val_c, wald_val_lh, p_val_lh))
 
     wald_df = pl.DataFrame(
         res,

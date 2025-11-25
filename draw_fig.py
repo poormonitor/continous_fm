@@ -14,6 +14,7 @@ def draw_continous(beta: pl.DataFrame):
     for i, column in enumerate(columns):
         plt.subplot(2, 3, i + 1)
         sns.lineplot(data=beta_pd, x="date", y=column, errorbar=("pi", 50))
+        plt.ylim(-2, 2)
         plt.title(f"Beta Continous - {column}")
         plt.xlabel("Date")
         plt.ylabel("Beta Value")

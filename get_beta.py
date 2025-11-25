@@ -53,16 +53,22 @@ def get_beta_uncontinous(rest_df: pl.DataFrame) -> pl.DataFrame:
     instruments_list = []
 
     for instrument, data_i in partitions.items():
-        A = data_i.select(columns_nc).to_numpy()
-        b = data_i["return"].to_numpy()
-        betas = solve_vector(A, b)[0]
-        betas_list.append(betas)
+        beta_col = []
+        for col in columns_nc:
+            data_col = data_i.filter(pl.col(col) != 0.0)
+            if data_col.height == 0:
+                beta = 0.0
+            else:
+                A = data_col.select(pl.col(col)).to_numpy()
+                b = data_col["return"].to_numpy()
+                beta = solve_vector(A, b)[0][0]
+            beta_col.append(beta)
+        betas_list.append(np.array(beta_col).flatten())
         instruments_list.append(instrument[0])
 
-    beta_arr = np.array(betas_list)
+    beta_arr = np.stack(betas_list)
     beta_df = pl.DataFrame(beta_arr, schema=columns_nc)
     beta_df = beta_df.with_columns(pl.Series("instrument", instruments_list))
-    beta_df = optimize_type(beta_df)
 
     return beta_df
 
@@ -106,6 +112,7 @@ def get_beta(factors, factor_cnt):
         beta_value = beta_value_c
 
     beta_value = remove_nan(beta_value)
+    beta_value = optimize_type(beta_value)
     beta_value = beta_value.with_columns(pl.col("date").str.to_datetime("%Y%m"))
 
     return beta_value

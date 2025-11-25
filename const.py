@@ -1,7 +1,7 @@
 from typing import List
 
 source = "/disk/d3/Data/financial/"
-std_cnt = 2
+std_cnt = 1.5
 njobs = 2
 start_year = 2006
 end_year = 2024
