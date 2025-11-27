@@ -18,7 +18,7 @@ def process_dir(data: Dict[str, List[pl.DataFrame]]):
     lambdas = data["lambdas"]
     tstats_list = data["tstats"]
     wald_list = data["wald"]
-    r2_list = data["r2s"]
+    r2_list: List[pl.Series] = data["r2s"]
 
     draw_continous(betas[-1])
     draw_scatter(betas[-1])
@@ -31,12 +31,10 @@ def process_dir(data: Dict[str, List[pl.DataFrame]]):
             lambda_df.join(
                 (
                     lambdas[i]
+                    .with_columns(pl.col(pl.Float32, pl.Float64) * 100)
+                    .with_columns(r2_list[i].alias("R^2"))
                     .mean()
-                    .with_columns(pl.col(pl.Float32, pl.Float64) * 10000)
-                    .drop("date", "alpha")
-                    .with_columns(
-                        r2_list[i].select("r2").mean().to_series().alias("R^2")
-                    )
+                    .drop("date")
                     .unpivot(variable_name="factor", value_name="lambda")
                     .rename({"lambda": f"FF{i+1}" if i > 0 else "CAPM"})
                     .with_columns(pl.col(pl.Float32).cast(pl.Float64))
@@ -49,7 +47,6 @@ def process_dir(data: Dict[str, List[pl.DataFrame]]):
                 (
                     tstats_list[i]
                     .rename(lambda x: x.replace("_tstat", ""))
-                    .drop("alpha")
                     .unpivot(variable_name="factor", value_name="tstat")
                     .rename({"tstat": f"FF{i+1}_tstat" if i > 0 else "CAPM_tstat"})
                 ),

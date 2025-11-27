@@ -1,10 +1,9 @@
 import polars as pl
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
-from read_file import read_daily_data, read_high_freq_data, read_valuation_data
-from const import get_time_range, njobs, std_cnt
+from read_file import read_daily_data, read_valuation_data
+from const import std_cnt
 from func import optimize_type, remove_nan
-from joblib import Parallel, delayed
 
 
 def build_smb_and_vmg(returns, val):
@@ -136,7 +135,7 @@ def calculate_mom(time):
     close_1m = (
         daily_1m.sort("date")
         .group_by("instrument")
-        .last()
+        .mean()
         .select(["instrument", "close"])
     )
 
@@ -146,7 +145,7 @@ def calculate_mom(time):
     close_1y = (
         daily_1y.sort("date")
         .group_by("instrument")
-        .last()
+        .mean()
         .select(["instrument", "close"])
     )
 
@@ -158,48 +157,48 @@ def calculate_mom(time):
     return mom.select(["instrument", "mom"])
 
 
-def get_factors_helper(time) -> pl.DataFrame:
-    print(f"Processing factors for time: {time}")
-
-    returns = read_high_freq_data(time)
+def get_factors_helper(time: str, returns: pl.DataFrame) -> pl.DataFrame:
     val = read_valuation_data(time)
     daily = read_daily_data(time)
 
     cap_t = val["total_market_cap"].quantile(0.3)
     instruments_keep = val.filter(pl.col("total_market_cap") > cap_t)["instrument"]
-    returns = returns.filter(pl.col("instrument").is_in(instruments_keep))
+    data_df = returns.filter(pl.col("instrument").is_in(instruments_keep))
 
     mom = calculate_mom(time)
-    returns = returns.join(mom, on="instrument", how="inner")
-    returns = returns.join(val, on="instrument", how="inner")
-    returns = returns.drop_nulls(subset=["total_market_cap", "mom"])
+    data_df = data_df.join(mom, on="instrument", how="inner")
+    data_df = data_df.join(val, on="instrument", how="inner")
+    data_df = data_df.drop_nulls(subset=["total_market_cap", "mom"])
 
-    returns = returns.with_columns(
+    data_df = data_df.with_columns(
         (pl.col("total_market_cap") * pl.col("return")).alias("total"),
         pl.col("total_market_cap").alias("count"),
     )
 
     cap_median = val["total_market_cap"].median()
-    returns = returns.with_columns(
+    data_df = data_df.with_columns(
         pl.when(pl.col("total_market_cap") <= cap_median)
         .then(0)
         .otherwise(1)
         .alias("cap_g")
     )
 
-    mkt = build_mkt(returns)
-    smb, vmg = build_smb_and_vmg(returns, val)
-    mom_factor = build_mom(returns, mom)
-    pmo = build_pmo(returns, daily)
+    mkt = build_mkt(data_df)
+    smb, vmg = build_smb_and_vmg(data_df, val)
+    mom_factor = build_mom(data_df, mom)
+    pmo = build_pmo(data_df, daily)
 
     factors = (
-        mkt.join(smb, on="date", how="left")
-        .join(vmg, on="date", how="left")
-        .join(pmo, on="date", how="left")
-        .join(mom_factor, on="date", how="left")
+        mkt.lazy()
+        .join(smb.lazy(), on="date", how="left")
+        .join(vmg.lazy(), on="date", how="left")
+        .join(pmo.lazy(), on="date", how="left")
+        .join(mom_factor.lazy(), on="date", how="left")
+        .collect()
+        .pipe(remove_nan)
+        .pipe(detach_factor)
+        .pipe(optimize_type)
     )
-
-    factors = optimize_type(factors)
 
     return factors
 
@@ -207,37 +206,20 @@ def get_factors_helper(time) -> pl.DataFrame:
 def detach_factor(factors: pl.DataFrame) -> pl.DataFrame:
     factor_cols = [c for c in factors.columns if c != "date"]
     exprs = []
+
     for key in factor_cols:
         std = factors[key].std()
-        exprs.append(
-            pl.when((pl.col(key) >= -std * std_cnt) & (pl.col(key) <= std * std_cnt))
-            .then(pl.col(key))
-            .otherwise(0.0)
-            .alias(f"{key}_c")
-        )
-        exprs.append(
-            pl.when(pl.col(key) < -std * std_cnt)
-            .then(pl.col(key))
-            .otherwise(0.0)
-            .alias(f"{key}_l")
-        )
-        exprs.append(
-            pl.when(pl.col(key) > std * std_cnt)
-            .then(pl.col(key))
-            .otherwise(0.0)
-            .alias(f"{key}_h")
+        col = pl.col(key)
+        thres = std_cnt * std
+        exprs.extend(
+            [
+                pl.when((col >= -thres) & (col <= thres))
+                .then(col)
+                .otherwise(0.0)
+                .alias(f"{key}_c"),
+                pl.when(col < -thres).then(col).otherwise(0.0).alias(f"{key}_l"),
+                pl.when(col > thres).then(col).otherwise(0.0).alias(f"{key}_h"),
+            ]
         )
 
     return factors.select(["date"] + exprs)
-
-
-def get_factors() -> pl.DataFrame:
-    results = Parallel(n_jobs=njobs, backend="loky")(
-        delayed(get_factors_helper)(time) for time in get_time_range()
-    )
-
-    df = pl.concat(results).sort("date")
-    df = remove_nan(df)
-    df = detach_factor(df)
-
-    return df

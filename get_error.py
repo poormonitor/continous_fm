@@ -1,73 +1,99 @@
 from const import get_time_range
 from joblib import Parallel, delayed
-from read_file import read_high_freq_data
-from func import solve_vector, remove_nan, optimize_type
+from read_file import read_daily_data
+from func import remove_nan, optimize_type
+from typing import List, Tuple
 from const import njobs
 from scipy.stats import chi2
 import polars as pl
+import polars_ols as pls
 import numpy as np
 
 
-def get_lambda_helper(time: str, beta: pl.DataFrame):
-    print(f"Processing lambdas for time: {time}")
-    data_15m = read_high_freq_data(time)
-
+def get_lambda_calculation(
+    time: str, beta: pl.DataFrame, data_df: pl.DataFrame
+) -> Tuple[pl.DataFrame, float]:
     target_date = pl.lit(time).str.to_datetime("%Y%m")
     beta = beta.filter(pl.col("date") == target_date)
     beta = beta.drop("date")
-    beta = beta.with_columns(pl.lit(1.0).cast(pl.Float32).alias("alpha"))
+
     beta_columns = [c for c in beta.columns if c != "instrument"]
 
-    returns = data_15m.select(["date", "instrument", "return"])
-    data_merged = returns.join(beta, on="instrument", how="left")
-    data_merged = remove_nan(data_merged)
-
-    partitions = data_merged.partition_by("date", as_dict=True)
-    lambdas_list = []
-    r2_list = []
-    keys = []
-
-    for key, data_now in partitions.items():
-        A = data_now.select(beta_columns).to_numpy()
-        b = data_now["return"].to_numpy()
-
-        r = solve_vector(A, b)
-        lambdas_list.append(r[0])
-
-        rss = np.sum(r[1])
-        tss = np.sum((b - np.mean(b)) ** 2)
-        r2 = 1 - rss / tss if tss != 0 else 1
-        r2_list.append(r2)
-
-        keys.append(key[0])
-
-    lambda_arr = np.array(lambdas_list)
-    lambda_df = pl.DataFrame(lambda_arr, schema=beta_columns)
-    lambda_df = optimize_type(lambda_df)
-    lambda_df = lambda_df.with_columns(pl.Series(keys).alias("date"))
-
-    r_arr = np.array(r2_list)
-    r2_df = pl.DataFrame(r_arr, schema=["r2"])
-    r2_df = optimize_type(r2_df)
-    r2_df = r2_df.with_columns(pl.Series(keys).alias("date"))
-
-    return lambda_df, r2_df
-
-
-def get_lambdas(beta: pl.DataFrame) -> pl.DataFrame:
-    results = Parallel(n_jobs=njobs, backend="loky")(
-        delayed(get_lambda_helper)(time, beta) for time in get_time_range()
+    data_merged = (
+        data_df.sort(["instrument", "date"])
+        .group_by("instrument")
+        .agg(((pl.col("close").last() / pl.col("open").first() - 1)).alias("return"))
+        .join(beta, on="instrument", how="left")
+        .pipe(remove_nan)
     )
 
-    all_lambdas = pl.concat([r[0] for r in results])
-    all_r2 = pl.concat([r[1] for r in results])
+    lambda_df = (
+        data_merged.select(
+            (
+                pls.compute_least_squares(
+                    pl.col("return"),
+                    pl.col(beta_columns),
+                    mode="statistics",
+                    ols_kwargs=pls.OLSKwargs(null_policy="drop"),
+                ).struct.field(["coefficients", "feature_names", "r2"])
+            ),
+        )
+        .explode(["coefficients", "feature_names"])
+        .pivot(on="feature_names", values="coefficients")
+    )
 
-    return all_lambdas, all_r2
+    r2 = lambda_df.select(pl.col("r2")).to_series().item()
+    lambda_df = lambda_df.drop("r2").with_columns(
+        pl.lit(time).str.to_datetime("%Y%m").alias("date")
+    )
+
+    return lambda_df, r2
+
+
+def get_lambda_helper(
+    time: str, betas: List[pl.DataFrame]
+) -> List[Tuple[pl.DataFrame, pl.DataFrame]]:
+    print(f"Processing lambdas for time: {time}")
+    returns = read_daily_data(time)
+    res = []
+
+    for beta in betas:
+        lambda_df, r2 = get_lambda_calculation(time, beta, returns)
+        res.append((lambda_df, r2))
+
+    return res
+
+
+def get_lambdas(
+    betas: List[pl.DataFrame],
+) -> Tuple[List[pl.DataFrame], List[pl.DataFrame]]:
+    results = Parallel(n_jobs=njobs, backend="loky")(
+        delayed(get_lambda_helper)(time, betas) for time in get_time_range()
+    )
+
+    lambdas, r2s = [], []
+
+    for i in range(len(betas)):
+        lambdas_i, r2s_i = [], []
+
+        for j in range(len(get_time_range())):
+            lambda_df_t, r2_t = results[j][i]
+            lambdas_i.append(lambda_df_t)
+            r2s_i.append(r2_t)
+
+        all_lambdas = pl.concat(lambdas_i).pipe(optimize_type)
+        all_r2s = pl.Series(r2s_i)
+
+        lambdas.append(all_lambdas)
+        r2s.append(all_r2s)
+
+    return lambdas, r2s
 
 
 def get_tstats(lambdas: pl.DataFrame) -> pl.DataFrame:
     cols = [c for c in lambdas.columns if c != "date"]
     T = lambdas.height
+
     tstats = (
         lambdas.with_columns(
             [
@@ -136,8 +162,24 @@ def get_wald(lambdas: pl.DataFrame) -> pl.DataFrame:
     return wald_df
 
 
-def get_error(lambdas: pl.DataFrame) -> pl.DataFrame:
+def get_error_helper(lambdas: pl.DataFrame) -> pl.DataFrame:
     tstats = get_tstats(lambdas)
     wald = get_wald(lambdas)
 
     return tstats, wald
+
+
+def get_error(
+    lambdas_list: List[pl.DataFrame],
+) -> Tuple[List[pl.DataFrame], List[pl.DataFrame]]:
+    results = Parallel(n_jobs=njobs, backend="loky")(
+        delayed(get_error_helper)(lambdas) for lambdas in lambdas_list
+    )
+
+    tstats_list, wald_list = [], []
+
+    for tstats, wald in results:
+        tstats_list.append(tstats)
+        wald_list.append(wald)
+
+    return tstats_list, wald_list

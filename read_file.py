@@ -3,6 +3,7 @@ from const import source, freq
 import polars as pl
 from func import optimize_type
 import pyarrow.orc as orc
+from functools import cache
 
 
 def read_orc_file(file_name, cols=None):
@@ -26,14 +27,20 @@ def read_high_freq_data(time):
     file_name = f"cn_stock_bar1m_c_{time}.orc"
     cols = ["instrument", "date", "close"]
     returns = read_orc_file(file_name, cols)
-    returns = transform_1m_to_freq(returns)
-    returns = optimize_type(returns)
-    returns = returns.with_columns(
-        pl.col("close").pct_change().over("instrument").alias("return")
-    ).drop_nulls(subset=["return"])
+    returns = (
+        returns.pipe(transform_1m_to_freq)
+        .pipe(optimize_type)
+        .with_columns(pl.col("close").pct_change().over("instrument").alias("return"))
+        .drop_nulls(subset=["return"])
+        .with_columns(pl.col("return").std().over("date").alias("return_std"))
+        .filter(pl.col("return_std") != 0)
+        .drop("return_std")
+        .select(["instrument", "date", "return"])
+    )
     return returns
 
 
+@cache
 def read_valuation_data(time):
     file_name = f"cn_stock_valuation_{time}.orc"
     cols = ["instrument", "date", "total_market_cap", "pe_ttm"]
@@ -43,9 +50,10 @@ def read_valuation_data(time):
     return val
 
 
+@cache
 def read_daily_data(time):
     file_name = f"cn_stock_bar1d_{time}.orc"
-    cols = ["instrument", "date", "close", "turn"]
+    cols = ["instrument", "date", "open", "close", "turn"]
     daily = read_orc_file(file_name, cols)
     daily = optimize_type(daily)
     return daily
