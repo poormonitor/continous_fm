@@ -1,6 +1,6 @@
-# Continuous Factor Model Analysis
+# Continuous Fama-MacBeth Analysis
 
-This project implements a continuous factor model analysis framework for financial data. It is designed to process high-frequency stock data (e.g., 15-minute bars), construct financial factors, and perform regression analysis to estimate betas and risk premia (lambdas).
+This project implements a Continuous Fama-MacBeth regression framework for financial data. It is designed to process high-frequency stock data (e.g., 15-minute bars), construct financial factors, and perform regression analysis to estimate continuous betas and risk premia (lambdas).
 
 ## Features
 
